@@ -1,0 +1,326 @@
+import UIKit
+import WebKit
+import SafariServices
+import AVFoundation
+
+/// Full-screen WKWebView shell around https://muse.ai
+/// Persistent cookie store -> you log in once, session survives relaunch.
+final class RootViewController: UIViewController {
+
+    private static let homeURL = URL(string: "https://muse.ai/")!
+    private static let safariUA = "Version/17.0 Mobile/15E148 Safari/604.1"
+
+    private var webView: WKWebView!
+    private let progressBar = UIProgressView(progressViewStyle: .bar)
+    private let refreshControl = UIRefreshControl()
+    private var progressObservation: NSKeyValueObservation?
+    private var errorView: UIView?
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(white: 0.99, alpha: 1)
+        configureWebView()
+        configureChrome()
+        loadHome()
+    }
+
+    // MARK: - Setup
+
+    private func configureWebView() {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()            // persist login
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        config.allowsInlineMediaPlayback = true
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+
+        let controller = WKUserContentController()
+        let meta = "var m=document.querySelector('meta[name=viewport]');"
+            + "if(m){m.setAttribute('content','width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover');}"
+        controller.addUserScript(WKUserScript(source: meta,
+                                              injectionTime: .atDocumentEnd,
+                                              forMainFrameOnly: true))
+        config.userContentController = controller
+
+        webView = WKWebView(frame: .zero, configuration: config)
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.allowsBackForwardNavigationGestures = true
+        webView.scrollView.keyboardDismissMode = .interactive
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        // Make WKWebView present the same UA as a real Safari tab.
+        webView.customUserAgent = nil
+        webView.configuration.applicationNameForUserAgent = Self.safariUA
+        if #available(iOS 16.4, *) { webView.isInspectable = true }
+
+        webView.scrollView.refreshControl = refreshControl
+        refreshControl.addTarget(self, action: #selector(handleRefresh), for: .valueChanged)
+
+        view.addSubview(webView)
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: view.topAnchor),
+            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+
+        progressObservation = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] web, _ in
+            guard let self else { return }
+            let p = Float(web.estimatedProgress)
+            self.progressBar.setProgress(p, animated: true)
+            self.progressBar.isHidden = p >= 1.0
+        }
+    }
+
+    private func configureChrome() {
+        progressBar.translatesAutoresizingMaskIntoConstraints = false
+        progressBar.progressTintColor = UIColor.systemBlue
+        progressBar.trackTintColor = .clear
+        progressBar.isHidden = true
+        view.addSubview(progressBar)
+        NSLayoutConstraint.activate([
+            progressBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            progressBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            progressBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            progressBar.heightAnchor.constraint(equalToConstant: 2)
+        ])
+
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(keyboardShown(_:)),
+            name: UIResponder.keyboardWillShowNotification, object: nil)
+    }
+
+    // MARK: - Actions
+
+    private func loadHome() {
+        var request = URLRequest(url: Self.homeURL)
+        request.timeoutInterval = 45
+        webView.load(request)
+    }
+
+    @objc private func handleRefresh() {
+        if webView.url == nil {
+            loadHome()
+        } else {
+            webView.reload()
+        }
+        refreshControl.endRefreshing()
+    }
+
+    @objc private func keyboardShown(_ note: Notification) {
+        // Nothing intrusive: WKWebView handles its own inset. Hook kept for future tuning.
+    }
+
+    private func showError(_ message: String) {
+        guard errorView == nil else { return }
+        let container = UIView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.backgroundColor = UIColor(white: 0.99, alpha: 1)
+
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.spacing = 14
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let icon = UIImageView(image: UIImage(systemName: "wifi.exclamationmark"))
+        icon.tintColor = .systemGray2
+        icon.contentMode = .scaleAspectFit
+        icon.heightAnchor.constraint(equalToConstant: 42).isActive = true
+
+        let label = UILabel()
+        label.text = message
+        label.numberOfLines = 0
+        label.textAlignment = .center
+        label.font = .systemFont(ofSize: 15)
+        label.textColor = .secondaryLabel
+
+        let button = UIButton(type: .system)
+        button.setTitle("Retry", for: .normal)
+        button.titleLabel?.font = .systemFont(ofSize: 17, weight: .semibold)
+        button.addTarget(self, action: #selector(retryTapped), for: .touchUpInside)
+
+        stack.addArrangedSubview(icon)
+        stack.addArrangedSubview(label)
+        stack.addArrangedSubview(button)
+        container.addSubview(stack)
+        view.addSubview(container)
+
+        NSLayoutConstraint.activate([
+            container.topAnchor.constraint(equalTo: view.topAnchor),
+            container.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            container.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            container.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            stack.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 40),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -40)
+        ])
+        errorView = container
+    }
+
+    private func hideError() {
+        errorView?.removeFromSuperview()
+        errorView = nil
+    }
+
+    @objc private func retryTapped() {
+        hideError()
+        loadHome()
+    }
+
+    private func openExternally(_ url: URL) {
+        let scheme = (url.scheme ?? "").lowercased()
+        if scheme == "http" || scheme == "https" {
+            let safari = SFSafariViewController(url: url)
+            safari.preferredControlTintColor = .systemBlue
+            present(safari, animated: true)
+        } else if UIApplication.shared.canOpenURL(url) {
+            UIApplication.shared.open(url)
+        }
+    }
+}
+
+// MARK: - WKNavigationDelegate
+
+extension RootViewController: WKNavigationDelegate {
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        hideError()
+        progressBar.isHidden = true
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        handleFailure(error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        handleFailure(error)
+    }
+
+    private func handleFailure(_ error: Error) {
+        let ns = error as NSError
+        if ns.code == NSURLErrorCancelled { return }
+        progressBar.isHidden = true
+        showError("Couldn't reach Muse.\nCheck your connection and try again.")
+    }
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow); return
+        }
+        let host = (url.host ?? "").lowercased()
+        let isMuse = host == "muse.ai" || host.hasSuffix(".muse.ai")
+        let isAuthHelper = host.hasSuffix("facebook.com") || host.hasSuffix("fbcdn.net")
+            || host.hasSuffix("instagram.com") || host.hasSuffix("apple.com")
+            || host.hasSuffix("google.com") || host.hasSuffix("gstatic.com")
+
+        let scheme = (url.scheme ?? "").lowercased()
+        if scheme != "http" && scheme != "https" && scheme != "about" {
+            openExternally(url)
+            decisionHandler(.cancel); return
+        }
+        if isMuse || isAuthHelper || navigationAction.targetFrame != nil {
+            decisionHandler(.allow); return
+        }
+        openExternally(url)
+        decisionHandler(.cancel)
+    }
+}
+
+// MARK: - WKUIDelegate
+
+extension RootViewController: WKUIDelegate {
+
+    func webView(_ webView: WKWebView,
+                 createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction,
+                 windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            let host = (url.host ?? "").lowercased()
+            let isMuse = host == "muse.ai" || host.hasSuffix(".muse.ai")
+                || host.hasSuffix("facebook.com") || host.hasSuffix("instagram.com")
+            if isMuse {
+                webView.load(navigationAction.request)
+            } else {
+                openExternally(url)
+            }
+        }
+        return nil
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping () -> Void) {
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
+        present(alert, animated: true)
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (Bool) -> Void) {
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(false) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
+        present(alert, animated: true)
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+        alert.addTextField { $0.text = defaultText }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+            completionHandler(alert.textFields?.first?.text)
+        })
+        present(alert, animated: true)
+    }
+
+    func webView(_ webView: WKWebView,
+                 requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                 initiatedByFrame frame: WKFrameInfo,
+                 type: WKMediaCaptureType,
+                 decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        decisionHandler(.prompt)
+    }
+
+    func webView(_ webView: WKWebView,
+                 runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping ([URL]?) -> Void) {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item, .image, .pdf])
+        picker.allowsMultipleSelection = parameters.allowsMultipleSelection
+        let delegate = DocumentPickerDelegate { urls in completionHandler(urls) }
+        objc_setAssociatedObject(picker, &documentPickerKey, delegate, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        picker.delegate = delegate
+        present(picker, animated: true)
+    }
+}
+
+private var documentPickerKey: UInt8 = 0
+
+final class DocumentPickerDelegate: NSObject, UIDocumentPickerDelegate {
+    private let completion: ([URL]?) -> Void
+    init(_ completion: @escaping ([URL]?) -> Void) { self.completion = completion }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        var secured: [URL] = []
+        for url in urls {
+            if url.startAccessingSecurityScopedResource() { secured.append(url) }
+        }
+        completion(secured.isEmpty ? nil : secured)
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        completion(nil)
+    }
+}
