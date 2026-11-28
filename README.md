@@ -24,7 +24,7 @@ installed app: full-screen, no browser chrome, persistent session.
 GitHub Actions (`.github/workflows/build.yml`) produces an **unsigned IPA** on
 every push to `main`:
 
-* Runner: `macos-14`, `xcodebuild archive` with `CODE_SIGNING_ALLOWED=NO`
+* Runner: `macos-latest` (Xcode 26.6, iOS SDK 26.5), `xcodebuild archive` with `CODE_SIGNING_ALLOWED=NO`
 * Output: `MuseLite-unsigned.ipa` artifact + SHA-256
 
 ## Install on iOS 17
